@@ -11,9 +11,12 @@ interface AgentCapabilitiesResult {
   webSearchEnabled: boolean;
   codeEnabled: boolean;
   skillsEnabled: boolean;
+  memoryEnabled: boolean;
   imageGenerationEnabled: boolean;
   deferredToolsEnabled: boolean;
   programmaticToolsEnabled: boolean;
+  backgroundToolsEnabled: boolean;
+  toolIntentsEnabled: boolean;
 }
 
 export default function useAgentCapabilities(
@@ -64,6 +67,11 @@ export default function useAgentCapabilities(
     [capabilities],
   );
 
+  const memoryEnabled = useMemo(
+    () => capabilities?.includes(AgentCapabilities.memory) ?? false,
+    [capabilities],
+  );
+
   const imageGenerationEnabled = useMemo(
     () => capabilities?.includes(AgentCapabilities.image_generation) ?? false,
     [capabilities],
@@ -79,11 +87,22 @@ export default function useAgentCapabilities(
     [capabilities],
   );
 
+  const backgroundToolsEnabled = useMemo(
+    () => capabilities?.includes(AgentCapabilities.run_in_background) ?? false,
+    [capabilities],
+  );
+
+  const toolIntentsEnabled = useMemo(
+    () => capabilities?.includes(AgentCapabilities.tool_intents) ?? false,
+    [capabilities],
+  );
+
   return {
     ocrEnabled,
     codeEnabled,
     toolsEnabled,
     skillsEnabled,
+    memoryEnabled,
     actionsEnabled,
     contextEnabled,
     artifactsEnabled,
@@ -92,5 +111,7 @@ export default function useAgentCapabilities(
     imageGenerationEnabled,
     deferredToolsEnabled,
     programmaticToolsEnabled,
+    backgroundToolsEnabled,
+    toolIntentsEnabled,
   };
 }

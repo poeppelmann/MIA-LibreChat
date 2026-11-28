@@ -6,8 +6,10 @@ const { Tool } = require('@librechat/agents/langchain/tools');
 const {
   applyAxiosProxyConfig,
   createMinimalRetentionRequest,
+  formatToolError,
   getHttpsProxyAgent,
-  enforceImageSizeLimit,
+  resolveFluxResultRequest,
+  createImageToolArtifact,
 } = require('@librechat/api');
 const { FileContext, ContentTypes } = require('librechat-data-provider');
 
@@ -92,6 +94,9 @@ const fluxApiJsonSchema = {
 const displayMessage =
   "Flux displayed an image. All generated images are already plainly visible, so don't repeat the descriptions in detail. Do not list download links as they are available in the UI already. The user may download the images by clicking on them, but do not mention anything about downloading to the user.";
 
+/** Endpoints that require a `finetune_id`, regardless of which `action` the caller selected. */
+const FINETUNED_ENDPOINTS = ['/v1/flux-pro-finetuned', '/v1/flux-pro-1.1-ultra-finetuned'];
+
 /**
  * FluxAPI - A tool for generating high-quality images from text prompts using the Flux API.
  * Each call generates one image. If multiple images are needed, make multiple consecutive calls with the same or varied prompts.
@@ -143,7 +148,7 @@ class FluxAPI extends Tool {
     // Use action: 'list_finetunes' to see available custom models. When using finetunes, use endpoint: '/v1/flux-pro-finetuned' (default) or '/v1/flux-pro-1.1-ultra-finetuned' for higher quality and aspect ratio.`;
 
     // Add base URL from environment variable with fallback
-    this.baseUrl = process.env.FLUX_API_BASE_URL || 'https://api.us1.bfl.ai';
+    this.baseUrl = process.env.FLUX_API_BASE_URL || 'https://api.bfl.ai';
 
     this.schema = fluxApiJsonSchema;
   }
@@ -201,8 +206,9 @@ class FluxAPI extends Tool {
       return this.getMyFinetunes(requestApiKey);
     }
 
-    // Handle finetuned generation
-    if (action === 'generate_finetuned') {
+    // Handle finetuned generation. Route by endpoint too, since a finetuned
+    // endpoint requires finetune_id regardless of which action was selected.
+    if (action === 'generate_finetuned' || FINETUNED_ENDPOINTS.includes(imageData.endpoint)) {
       return this.generateFinetunedImage(imageData, requestApiKey);
     }
 
@@ -236,7 +242,6 @@ class FluxAPI extends Tool {
     }
 
     const generateUrl = `${this.baseUrl}${imageData.endpoint || '/v1/flux-pro'}`;
-    const resultUrl = `${this.baseUrl}/v1/get_result`;
 
     logger.debug('[FluxAPI] Generating image with payload:', payload);
     logger.debug('[FluxAPI] Using endpoint:', generateUrl);
@@ -252,16 +257,14 @@ class FluxAPI extends Tool {
         ...this.getAxiosConfig(),
       });
     } catch (error) {
-      const details = this.getDetails(error?.response?.data || error.message);
-      logger.error('[FluxAPI] Error while submitting task:', details);
-
-      return this.returnValue(
-        `Something went wrong when trying to generate the image. The Flux API may be unavailable:
-        Error Message: ${details}`,
-      );
+      return this.returnValue(formatToolError(error, 'Flux'));
     }
 
-    const taskId = taskResponse.data.id;
+    const resultRequest = resolveFluxResultRequest(
+      this.baseUrl,
+      taskResponse.data.id,
+      taskResponse.data.polling_url,
+    );
 
     // Polling for the result
     let status = 'Pending';
@@ -270,13 +273,13 @@ class FluxAPI extends Tool {
       try {
         // Wait 2 seconds between polls
         await new Promise((resolve) => setTimeout(resolve, 2000));
-        const resultResponse = await axios.get(resultUrl, {
+        const resultResponse = await axios.get(resultRequest.url, {
           headers: {
             'x-key': requestApiKey,
             Accept: 'application/json',
           },
-          params: { id: taskId },
-          ...this.getAxiosConfig(),
+          params: resultRequest.params,
+          ...applyAxiosProxyConfig({}, resultRequest.url),
         });
         status = resultResponse.data.status;
 
@@ -314,21 +317,7 @@ class FluxAPI extends Tool {
         }
         const imageResponse = await fetch(imageUrl, fetchOptions);
         const arrayBuffer = await imageResponse.arrayBuffer();
-        const buffer = Buffer.from(arrayBuffer);
-        const contentType = imageResponse.headers.get('content-type');
-        const mimeType = contentType?.split(';')[0]?.trim() || 'image/png';
-        const { buffer: finalBuffer, mimeType: finalMimeType } = await enforceImageSizeLimit(
-          buffer,
-          mimeType,
-        );
-        const content = [
-          {
-            type: ContentTypes.IMAGE_URL,
-            image_url: {
-              url: `data:${finalMimeType};base64,${finalBuffer.toString('base64')}`,
-            },
-          },
-        ];
+        const artifact = await createImageToolArtifact(Buffer.from(arrayBuffer));
 
         const response = [
           {
@@ -336,10 +325,9 @@ class FluxAPI extends Tool {
             text: displayMessage,
           },
         ];
-        return [response, { content }];
+        return [response, artifact];
       } catch (error) {
-        logger.error('Error processing image for agent:', error);
-        return this.returnValue(`Failed to process the image. ${error.message}`);
+        return this.returnValue(formatToolError(error, 'Flux'));
       }
     }
 
@@ -370,9 +358,7 @@ class FluxAPI extends Tool {
       this.result = this.returnMetadata ? result : this.wrapInMarkdown(result.filepath);
       return this.returnValue(this.result);
     } catch (error) {
-      const details = this.getDetails(error?.message ?? 'No additional error details.');
-      logger.error('Error while saving the image:', details);
-      return this.returnValue(`Failed to save the image locally. ${details}`);
+      return this.returnValue(formatToolError(error, 'Flux'));
     }
   }
 
@@ -422,9 +408,7 @@ class FluxAPI extends Tool {
       }
       return JSON.stringify(finetuneDetails);
     } catch (error) {
-      const details = this.getDetails(error?.response?.data || error.message);
-      logger.error('[FluxAPI] Error while getting finetunes:', details);
-      const errorMsg = `Failed to get finetunes: ${details}`;
+      const errorMsg = formatToolError(error, 'Flux');
       return this.isAgent ? this.returnValue([errorMsg, {}]) : new Error(errorMsg);
     }
   }
@@ -441,12 +425,11 @@ class FluxAPI extends Tool {
     }
 
     // Validate endpoint is appropriate for finetuned generation
-    const validFinetunedEndpoints = ['/v1/flux-pro-finetuned', '/v1/flux-pro-1.1-ultra-finetuned'];
     const endpoint = imageData.endpoint || '/v1/flux-pro-finetuned';
 
-    if (!validFinetunedEndpoints.includes(endpoint)) {
+    if (!FINETUNED_ENDPOINTS.includes(endpoint)) {
       throw new Error(
-        `Invalid endpoint for finetuned generation. Must be one of: ${validFinetunedEndpoints.join(', ')}`,
+        `Invalid endpoint for finetuned generation. Must be one of: ${FINETUNED_ENDPOINTS.join(', ')}`,
       );
     }
 
@@ -478,7 +461,6 @@ class FluxAPI extends Tool {
     }
 
     const generateUrl = `${this.baseUrl}${endpoint}`;
-    const resultUrl = `${this.baseUrl}/v1/get_result`;
 
     logger.debug('[FluxAPI] Generating finetuned image with payload:', payload);
     logger.debug('[FluxAPI] Using endpoint:', generateUrl);
@@ -494,15 +476,14 @@ class FluxAPI extends Tool {
         ...this.getAxiosConfig(),
       });
     } catch (error) {
-      const details = this.getDetails(error?.response?.data || error.message);
-      logger.error('[FluxAPI] Error while submitting finetuned task:', details);
-      return this.returnValue(
-        `Something went wrong when trying to generate the finetuned image. The Flux API may be unavailable:
-        Error Message: ${details}`,
-      );
+      return this.returnValue(formatToolError(error, 'Flux'));
     }
 
-    const taskId = taskResponse.data.id;
+    const resultRequest = resolveFluxResultRequest(
+      this.baseUrl,
+      taskResponse.data.id,
+      taskResponse.data.polling_url,
+    );
 
     // Polling for the result
     let status = 'Pending';
@@ -511,13 +492,13 @@ class FluxAPI extends Tool {
       try {
         // Wait 2 seconds between polls
         await new Promise((resolve) => setTimeout(resolve, 2000));
-        const resultResponse = await axios.get(resultUrl, {
+        const resultResponse = await axios.get(resultRequest.url, {
           headers: {
             'x-key': requestApiKey,
             Accept: 'application/json',
           },
-          params: { id: taskId },
-          ...this.getAxiosConfig(),
+          params: resultRequest.params,
+          ...applyAxiosProxyConfig({}, resultRequest.url),
         });
         status = resultResponse.data.status;
 
@@ -553,21 +534,7 @@ class FluxAPI extends Tool {
         }
         const imageResponse = await fetch(imageUrl, fetchOptions);
         const arrayBuffer = await imageResponse.arrayBuffer();
-        const buffer = Buffer.from(arrayBuffer);
-        const contentType = imageResponse.headers.get('content-type');
-        const mimeType = contentType?.split(';')[0]?.trim() || 'image/png';
-        const { buffer: finalBuffer, mimeType: finalMimeType } = await enforceImageSizeLimit(
-          buffer,
-          mimeType,
-        );
-        const content = [
-          {
-            type: ContentTypes.IMAGE_URL,
-            image_url: {
-              url: `data:${finalMimeType};base64,${finalBuffer.toString('base64')}`,
-            },
-          },
-        ];
+        const artifact = await createImageToolArtifact(Buffer.from(arrayBuffer));
 
         const response = [
           {
@@ -575,10 +542,9 @@ class FluxAPI extends Tool {
             text: displayMessage,
           },
         ];
-        return [response, { content }];
+        return [response, artifact];
       } catch (error) {
-        logger.error('[FluxAPI] Error processing finetuned image for agent:', error);
-        return this.returnValue(`Failed to process the finetuned image. ${error.message}`);
+        return this.returnValue(formatToolError(error, 'Flux'));
       }
     }
 
@@ -600,9 +566,7 @@ class FluxAPI extends Tool {
       this.result = this.returnMetadata ? result : this.wrapInMarkdown(result.filepath);
       return this.returnValue(this.result);
     } catch (error) {
-      const details = this.getDetails(error?.message ?? 'No additional error details.');
-      logger.error('Error while saving the finetuned image:', details);
-      return this.returnValue(`Failed to save the finetuned image locally. ${details}`);
+      return this.returnValue(formatToolError(error, 'Flux'));
     }
   }
 }

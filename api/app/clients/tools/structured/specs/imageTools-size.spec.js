@@ -7,13 +7,11 @@ const fs = require('fs');
 const axios = require('axios');
 const sharp = require('sharp');
 const OpenAI = require('openai');
-const undici = require('undici');
 const fetch = require('node-fetch');
 const { MAX_IMAGE_BASE64_BYTES } = require('@librechat/api');
 const createOpenAIImageTools = require('../OpenAIImageTools');
 const StableDiffusionAPI = require('../StableDiffusion');
 const FluxAPI = require('../FluxAPI');
-const DALLE3 = require('../DALLE3');
 
 jest.mock('axios');
 jest.mock('openai');
@@ -30,13 +28,7 @@ jest.mock('~/models', () => ({
   getFiles: jest.fn().mockResolvedValue([]),
 }));
 
-const ENV_KEYS = [
-  'DALLE_API_KEY',
-  'FLUX_API_KEY',
-  'SD_WEBUI_URL',
-  'IMAGE_GEN_OAI_API_KEY',
-  'PROXY',
-];
+const ENV_KEYS = ['FLUX_API_KEY', 'SD_WEBUI_URL', 'IMAGE_GEN_OAI_API_KEY', 'PROXY'];
 
 let oversizedPng;
 
@@ -48,6 +40,9 @@ const imageResponse = (buffer) => ({
 });
 
 const CAPPED = { mimeType: 'image/webp', fitsLimit: true };
+
+/** Upstream bounds Flux results itself (createImageToolArtifact): PNG kept, at most 5 MiB of base64. */
+const UPSTREAM_IMAGE_BASE64_LIMIT = 5 * 1024 * 1024;
 
 /** Reads the MIME type of the tool-result image and whether its base64 fits the limit. */
 function summarizeImage(message) {
@@ -76,7 +71,6 @@ describe('image tools - agent mode tool-result size cap', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
-    process.env.DALLE_API_KEY = 'test-dalle-key';
     process.env.FLUX_API_KEY = 'test-flux-key';
     process.env.SD_WEBUI_URL = 'http://localhost:7860';
     process.env.IMAGE_GEN_OAI_API_KEY = 'test-oai-key';
@@ -96,27 +90,6 @@ describe('image tools - agent mode tool-result size cap', () => {
   it('uses a fixture that exceeds the limit', () => {
     expect(oversizedPng.toString('base64').length).toBeGreaterThan(MAX_IMAGE_BASE64_BYTES);
   });
-
-  it('DALLE3 caps an oversized image', async () => {
-    OpenAI.mockImplementation(() => ({
-      images: {
-        generate: jest.fn().mockResolvedValue({ data: [{ url: 'https://example.com/a.png' }] }),
-      },
-    }));
-    undici.fetch.mockResolvedValue(imageResponse(oversizedPng));
-
-    const dalle = new DALLE3({ isAgent: true });
-    const message = await dalle.invoke(
-      makeToolCall('dalle', {
-        prompt: 'a box',
-        quality: 'standard',
-        size: '1024x1024',
-        style: 'vivid',
-      }),
-    );
-
-    expect(summarizeImage(message)).toEqual(CAPPED);
-  }, 30000);
 
   describe('FluxAPI', () => {
     beforeEach(() => {
@@ -144,14 +117,17 @@ describe('image tools - agent mode tool-result size cap', () => {
         },
       ],
     ])(
-      'caps an oversized image for %s',
+      'bounds an oversized image for %s (upstream limit)',
       async (_action, args) => {
         const flux = new FluxAPI({ isAgent: true });
         const invokePromise = flux.invoke(makeToolCall('flux', args));
         await jest.runAllTimersAsync();
         const message = await invokePromise;
 
-        expect(summarizeImage(message)).toEqual(CAPPED);
+        const [image] = message.artifact.content;
+        const [, mimeType, data] = image.image_url.url.match(/^data:([^;]+);base64,(.*)$/);
+        expect(mimeType).toBe('image/png');
+        expect(data.length).toBeLessThanOrEqual(UPSTREAM_IMAGE_BASE64_LIMIT);
       },
       30000,
     );
