@@ -1,6 +1,17 @@
 name: Build and Push MIA - LibreChat Container to ACR
 
+# Release model of the ACR (MIA-Config ADR-2026-11-20-mia-config-consumer-of-ppmiaacr):
+#   pull request into release  build the image and push it to dev/mia:<git tree hash>; a state already in
+#                              dev/ is reused.
+#   push to release            copy the dev/ digest unchanged into the release path: mia:<package.json version>,
+#                              or mia:<version>-rebuild.<n> when that version is already released with another
+#                              digest. Release tags are never moved. When dev/ has no build of the merged state
+#                              (branch not up to date, or no PR build), this job builds it first.
+# Only the release path may run on test and prod; dev/ is for the dev and mgmt clusters.
+
 on:
+  pull_request:
+    branches: ["release"]
   push:
     branches: ["release"]
   workflow_dispatch:
@@ -9,24 +20,101 @@ permissions:
   id-token: write
   contents: read
 
+env:
+  IMAGE_NAME: mia
+  DEV_IMAGE_NAME: dev/mia
+
 jobs:
-  build-and-push:
+  build-dev:
+    name: Build dev/mia
+    # Forks get no OIDC token and must not push to the ACR.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    # OIDC subject repo:poeppelmann/MIA-LibreChat:environment:release-dev-build (federated credential on the ACR app).
+    environment: release-dev-build
+    concurrency:
+      group: mia-dev-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
 
-    env:
-      IMAGE_NAME: mia
+      - name: Compute image metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          {
+            echo "tree=$(git rev-parse 'HEAD^{tree}')"
+            echo "date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          } >> "$GITHUB_OUTPUT"
 
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Login to ACR
+        run: az acr login --name "${{ vars.ACR_NAME }}"
+
+      - name: Reuse an existing dev build
+        id: state
+        env:
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          TREE: ${{ steps.meta.outputs.tree }}
+        run: |
+          set -euo pipefail
+          existing="$(az acr manifest show-metadata --registry "$ACR_NAME" --name "$DEV_IMAGE_NAME:$TREE" --query digest -o tsv 2>/dev/null || true)"
+          echo "reuse=$([ -n "$existing" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          if [ -n "$existing" ]; then
+            echo "- \`$DEV_IMAGE_NAME:$TREE\` already built ($existing); reused." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build and push to dev/
+        if: steps.state.outputs.reuse == 'false'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile.multi
+          push: true
+          provenance: false
+          tags: ${{ vars.ACR_REGISTRY_SERVER }}/${{ env.DEV_IMAGE_NAME }}:${{ steps.meta.outputs.tree }}
+          build-args: |
+            BUILD_COMMIT=${{ github.event.pull_request.head.sha }}
+            BUILD_BRANCH=${{ github.head_ref }}
+            BUILD_DATE=${{ steps.meta.outputs.date }}
+
+      - name: Summary
+        if: steps.state.outputs.reuse == 'false'
+        env:
+          TREE: ${{ steps.meta.outputs.tree }}
+        run: echo "- Pushed \`$DEV_IMAGE_NAME:$TREE\`; merging into release promotes this digest." >> "$GITHUB_STEP_SUMMARY"
+
+  promote:
+    name: Release mia
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/release'
+    runs-on: ubuntu-latest
+    # No environment: the OIDC subject stays repo:poeppelmann/MIA-LibreChat:ref:refs/heads/release.
+    # One release run at a time, so two runs never both pick the same free tag.
+    concurrency:
+      group: mia-release
+      cancel-in-progress: false
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Read version
-        id: version
-        run: echo "tag=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
-
-      - name: Compute build metadata
-        id: build
-        run: echo "date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+      - name: Compute image metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          {
+            echo "version=$(node -p "require('./package.json').version")"
+            echo "tree=$(git rev-parse 'HEAD^{tree}')"
+            echo "date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Azure login (OIDC)
         uses: azure/login@v2
@@ -43,14 +131,67 @@ jobs:
       - name: Login to ACR
         run: az acr login --name "${{ vars.ACR_NAME }}"
 
-      - name: Build and push Docker image
+      - name: Look up the dev build of this state
+        id: dev
+        env:
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          TREE: ${{ steps.meta.outputs.tree }}
+        run: |
+          set -euo pipefail
+          digest="$(az acr manifest show-metadata --registry "$ACR_NAME" --name "$DEV_IMAGE_NAME:$TREE" --query digest -o tsv 2>/dev/null || true)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          if [ -z "$digest" ]; then
+            echo "::notice::$DEV_IMAGE_NAME:$TREE does not exist (branch not up to date with release, or no PR build); building it now."
+          fi
+
+      - name: Build and push to dev/ (no PR build of this state)
+        if: steps.dev.outputs.digest == ''
         uses: docker/build-push-action@v5
         with:
           context: .
           file: ./Dockerfile.multi
           push: true
-          tags: ${{ vars.ACR_REGISTRY_SERVER }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
+          provenance: false
+          tags: ${{ vars.ACR_REGISTRY_SERVER }}/${{ env.DEV_IMAGE_NAME }}:${{ steps.meta.outputs.tree }}
           build-args: |
             BUILD_COMMIT=${{ github.sha }}
             BUILD_BRANCH=${{ github.ref_name }}
-            BUILD_DATE=${{ steps.build.outputs.date }}
+            BUILD_DATE=${{ steps.meta.outputs.date }}
+
+      - name: Promote the dev/ digest to the release path
+        env:
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          ACR_SERVER: ${{ vars.ACR_REGISTRY_SERVER }}
+          TREE: ${{ steps.meta.outputs.tree }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          digest_of() {
+            az acr manifest show-metadata --registry "$ACR_NAME" --name "$1" --query digest -o tsv 2>/dev/null || true
+          }
+          digest="$(digest_of "$DEV_IMAGE_NAME:$TREE")"
+          [ -n "$digest" ] || { echo "::error::$DEV_IMAGE_NAME:$TREE is missing after the build."; exit 1; }
+
+          # The version tag and its rebuilds: v0.8.9, v0.8.9-rebuild.1, ... A digest already released under one
+          # of them is not released again.
+          tags="$(az acr repository show-tags --name "$ACR_NAME" --repository "$IMAGE_NAME" -o tsv)"
+          family="$(grep -E "^${VERSION//./\\.}(-rebuild\.[0-9]+)?$" <<< "$tags" || true)"
+          for tag in $family; do
+            if [ "$(digest_of "$IMAGE_NAME:$tag")" = "$digest" ]; then
+              echo "- \`$IMAGE_NAME:$tag\` already holds $digest." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+
+          if ! grep -qx -- "$VERSION" <<< "$family"; then
+            tag="$VERSION"
+          else
+            last="$(grep -oE -- '-rebuild\.[0-9]+$' <<< "$family" | grep -oE '[0-9]+$' | sort -n | tail -1 || true)"
+            tag="$VERSION-rebuild.$(( ${last:-0} + 1 ))"
+          fi
+
+          # Release tags are never moved: without --force, import fails if the tag appeared meanwhile.
+          az acr import --name "$ACR_NAME" --source "$ACR_SERVER/$DEV_IMAGE_NAME@$digest" --image "$IMAGE_NAME:$tag"
+          copied="$(digest_of "$IMAGE_NAME:$tag")"
+          [ "$copied" = "$digest" ] || { echo "::error::$IMAGE_NAME:$tag holds $copied, expected $digest."; exit 1; }
+          echo "- Released \`$IMAGE_NAME:$tag\` ($digest) from \`$DEV_IMAGE_NAME:$TREE\`." >> "$GITHUB_STEP_SUMMARY"
