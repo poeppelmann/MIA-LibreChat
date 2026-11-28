@@ -73,21 +73,25 @@ If anything fails: fix the cause on the merge branch (port the missing custom co
 
 If the developer names a new customization, add it to `customizations.md`.
 
-## Step 6: Build and tests
+## Step 6: Build, tests and static checks
 
 ```
 npm run smart-reinstall
 npm run build
-cd packages/api && npx jest
-cd ../../api && npx jest
-cd ../packages/api && npx tsc --noEmit
+cd packages/api && npx jest --ci -w 4 --testPathIgnorePatterns='\.*integration\.|\.*helper\.|__tests__/helpers/|\.*manual\.spec\.'
+cd ../../api && npx jest --ci -w 4
+cd ../packages/api && NODE_OPTIONS=--max-old-space-size=8192 npx tsc --noEmit
+cd ../.. && NODE_OPTIONS=--max-old-space-size=8192 node scripts/static-checks.mts --against "$(git rev-parse 'refs/tags/<NEW_TAG>^{commit}')" --full
 ```
 
-Check failures for merge causes first (custom code against the new upstream API). Do not weaken tests. If a failure is clearly upstream-side, note it in the PR.
+The ignore pattern is the one upstream's `test:ci` uses. `-w 4` and the larger heap avoid out-of-memory kills in WSL (`SIGKILL` of jest workers, MongoMemoryServer hook timeouts, "JavaScript heap out of memory" in `tsc`). `--against refs/tags/<NEW_TAG>` scopes the static checks to the fork changes (a few dozen files) instead of the whole upstream history.
+
+Check failures for merge causes first (custom code against the new upstream API). Do not weaken tests. Re-run a failing suite alone with `--runInBand` before calling it environment-related, and compare its files with the tag (`git diff refs/tags/<NEW_TAG> HEAD -- <dir>`). Known local-only failures as of v0.8.9: `packages/api/src/files/documents/libreoffice.spec.ts` (runs when LibreOffice is installed), `spreadsheet.spec.ts` (heap-ceiling test) and `*.cache_integration.spec.ts` (need Redis). Note every failure that is clearly upstream-side or environment-related in the PR.
 
 ## Step 7: Draft PR
 
-1. `git push -u origin merge/<NEW_TAG>-into-release`
+1. `LIBRECHAT_PRE_PUSH_BASE=refs/tags/<NEW_TAG> NODE_OPTIONS=--max-old-space-size=8192 git push -u origin merge/<NEW_TAG>-into-release`
+   Upstream's pre-push hook (since v0.8.9) diffs against `origin/dev`, which is a stale branch in this fork, so without the variable it checks the whole upstream history and fails on upstream files. Never bypass the hook with `--no-verify`; if it fails with the tag as base, fix the cause.
 2. `gh pr create -R poeppelmann/MIA-LibreChat --draft --base release --head merge/<NEW_TAG>-into-release --title "chore: merge <NEW_TAG> into release"`
 3. PR body: write it in English and follow `.github/pull_request_template.md` (sections `Summary`, `Change Type`, `Testing` with `Test Configuration`, `Checklist`). Delete irrelevant options and tick only what is true.
    - `Summary`: chosen tag and `OLD_TAG`, resolved conflicts, moved files, notes from Step 3 (.env, config, Node, version)
