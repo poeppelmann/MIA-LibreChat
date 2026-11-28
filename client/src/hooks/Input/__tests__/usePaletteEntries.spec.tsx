@@ -609,4 +609,40 @@ describe('usePaletteEntries', () => {
       expect(keysOf(entries().result).filter((key) => key.startsWith('mcp:'))).toEqual([]);
     });
   });
+
+  describe('image generation (MIA)', () => {
+    const imageGenKey = 'builtin:image_generation';
+
+    beforeEach(() => {
+      mockCapabilities = { ...allCapabilities, imageGenerationEnabled: true };
+      mockContext = { ...fullContext(), imageGeneration: toggle(false) };
+    });
+
+    it('offers the row after file search when the capability is enabled', () => {
+      const keys = keysOf(entries().result);
+      expect(keys).toContain(imageGenKey);
+      expect(keys.indexOf(imageGenKey)).toBe(keys.indexOf('builtin:file_search') + 1);
+    });
+
+    it('withholds the row without the capability', () => {
+      mockCapabilities = { ...allCapabilities, imageGenerationEnabled: false };
+      expect(keysOf(entries().result)).not.toContain(imageGenKey);
+    });
+
+    it('flips the image generation toggle when chosen', () => {
+      const imageGeneration = toggle(false);
+      mockContext = { ...fullContext(), imageGeneration };
+      const row = entries().result.current.find((item) => item.key === imageGenKey);
+
+      act(() => row?.onSelect());
+
+      expect(imageGeneration.debouncedChange).toHaveBeenCalledWith({ value: true });
+    });
+
+    it('reads its on and pinned state from its own toggle', () => {
+      mockContext = { ...fullContext(), imageGeneration: toggle(true, true) };
+      const row = entries().result.current.find((item) => item.key === imageGenKey);
+      expect(row).toEqual(expect.objectContaining({ active: true, pinned: true }));
+    });
+  });
 });
