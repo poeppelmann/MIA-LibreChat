@@ -279,9 +279,8 @@ describe('OpenAIImageTools - IMAGE_GEN_OAI_MODEL environment variable', () => {
           expect.any(Object),
         );
         for (const artifact of [generation, edit]) {
-          expect(artifact.content[0].image_url.url).toBe(
-            'data:image/png;base64,base64-encoded-image-data',
-          );
+          /* MIA: results are re-encoded in IMAGE_GEN_OAI_OUTPUT_FORMAT (default jpeg) and size-capped. */
+          expect(artifact.content[0].image_url.url).toMatch(/^data:image\/jpeg;base64,\S+$/);
           expect(artifact.file_ids).toHaveLength(1);
         }
       },
