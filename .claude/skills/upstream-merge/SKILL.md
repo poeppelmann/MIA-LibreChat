@@ -100,6 +100,9 @@ Check failures for merge causes first (custom code against the new upstream API)
    - Mandatory note in `Summary`: "Merging into `release` triggers the ACR build and overwrites the image tag `mia:<version>`. Merge only by the developer. Note the rollback tag/digest first."
    - Ends with `🤖 Generated with [Claude Code](https://claude.com/claude-code)`
 4. Show `gh pr checks <nr>` once. Do not wait for the merge and do not change anything else on the PR.
+   Expected red checks on an upstream merge PR (known as of v0.8.9; the `release` ruleset requires no status checks, so they do not block the merge):
+   - `Static checks` / `static` with only "Design-rule suppressions" failing: CI diffs against the PR base (`release`, the previous tag), so every file upstream added between the tags counts as added by this PR. Confirm that none of the flagged files is fork-modified: `git diff --name-only refs/tags/<NEW_TAG> HEAD` must not list any of them. Any other failing static check is a real finding.
+   - `axe-linter`: the workflow `a11y.yml` is disabled in this fork (no `AXE_LINTER_API_KEY`); a red run means it was re-enabled.
 
 ## Step 8: Handover
 
