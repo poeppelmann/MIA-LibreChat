@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Merge an upstream release into `release`
 
-Runs the whole flow up to the draft PR. The agent never merges the PR. A merge into `release` triggers the ACR build (`.github/workflows/acr-build-and-push-libre-chat.yml`) and overwrites the image tag `mia:<package.json version>`.
+Runs the whole flow up to the draft PR. The agent never merges the PR. A merge into `release` triggers the ACR build (`.github/workflows/acr-build-and-push-libre-chat.yml`) and pushes `pp-vendor/mia-librechat:<package.json version>`. A fix of the same version re-pushes the tag with a new digest; MIA-APPs then releases it as `release/mia-librechat:<tag>-rebuild.<n>`.
 
 ## Hard rules
 
